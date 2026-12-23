@@ -11,6 +11,11 @@ import android.util.Log
 import android.view.SurfaceHolder
 import androidx.preference.PreferenceManager
 import java.io.IOException
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.os.Build
+import java.io.File
 
 /**
  * Renders the user's chosen video as a looping live wallpaper.
@@ -26,6 +31,9 @@ class VideoWallpaperService : WallpaperService() {
     inner class VideoEngine : Engine(), SharedPreferences.OnSharedPreferenceChangeListener {
 
         private var mediaPlayer: MediaPlayer? = null
+        private var audioManager: AudioManager? = null
+        private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+        private var otherMusicPlaying = false
         private var prefs: SharedPreferences? = null
         // @Volatile because the GIF path reads it on the render thread.
         @Volatile
@@ -116,6 +124,19 @@ class VideoWallpaperService : WallpaperService() {
             super.onCreate(surfaceHolder)
             prefs = PreferenceManager.getDefaultSharedPreferences(this@VideoWallpaperService)
             prefs?.registerOnSharedPreferenceChangeListener(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = getSystemService(AudioManager::class.java)
+                val callback = object : AudioManager.AudioPlaybackCallback() {
+                    override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                        updateOtherMusic(configs)
+                    }
+                }
+                audioManager = manager
+                playbackCallback = callback
+                manager.registerAudioPlaybackCallback(callback, Handler(mainLooper))
+                // The callback only reports changes, so check what's already playing.
+                updateOtherMusic(manager.activePlaybackConfigurations)
+            }
         }
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
@@ -156,6 +177,7 @@ class VideoWallpaperService : WallpaperService() {
         }
 
         override fun onVisibilityChanged(isVisible: Boolean) {
+            super.onVisibilityChanged(isVisible)
             visible = isVisible
             if (isVisible) {
                 startDrawLoopIfVisible()
@@ -177,6 +199,7 @@ class VideoWallpaperService : WallpaperService() {
             // applySpeed keeps state transitions to one guarded path.
             val speed = prefs?.getFloat(PREF_PLAYBACK_SPEED, DEFAULT_SPEED) ?: DEFAULT_SPEED
             applySpeed(player, speed)
+            applyVolume(player)
         }
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -201,6 +224,9 @@ class VideoWallpaperService : WallpaperService() {
             prefs?.unregisterOnSharedPreferenceChangeListener(this)
             releasePlayer()
             releaseRenderer()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                playbackCallback?.let { audioManager?.unregisterAudioPlaybackCallback(it) }
+            }
         }
 
         /**
@@ -232,6 +258,7 @@ class VideoWallpaperService : WallpaperService() {
         override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
             val holder = currentHolder ?: return
             when (key) {
+                "enable_audio" -> mediaPlayer?.let { applyVolume(it) }
                 PREF_PLAYBACK_SPEED -> {
                     // Speed can be applied to the running player without re-preparing.
                     val speed = sharedPreferences?.getFloat(PREF_PLAYBACK_SPEED, DEFAULT_SPEED)
@@ -253,7 +280,7 @@ class VideoWallpaperService : WallpaperService() {
                         }
                     }
                 }
-                PREF_VIDEO_URI -> {
+                PREF_VIDEO_URI, PREF_ROTATED_PATH -> {
                     preparePlayer(holder)
                 }
             }
@@ -297,7 +324,15 @@ class VideoWallpaperService : WallpaperService() {
 
             try {
                 val player = MediaPlayer()
-                player.setDataSource(applicationContext, uri)
+                player.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                val rotated = prefs?.getString(PREF_ROTATED_PATH, null)
+                    ?.let { File(it) }?.takeIf { it.exists() }
+                player.setDataSource(applicationContext, rotated?.let { Uri.fromFile(it) } ?: uri)
                 // Target the renderer's input Surface (backed by a
                 // SurfaceTexture), not holder.surface directly. MediaPlayer
                 // decodes into that texture; VideoFrameRenderer draws it to
@@ -317,7 +352,7 @@ class VideoWallpaperService : WallpaperService() {
                     player.setSurface(holder.surface)
                 }
                 player.isLooping = true
-                player.setVolume(0f, 0f) // wallpapers should be silent
+                applyVolume(player) // wallpapers should be silent
                 player.setOnPreparedListener {
                     consecutiveErrorRetries = 0
                     applySpeed(it, speed)
@@ -432,6 +467,19 @@ class VideoWallpaperService : WallpaperService() {
          * behind the actual native state transition on this device closely
          * enough for two back-to-back calls to both see it as false.
          */
+        private fun updateOtherMusic(configs: List<AudioPlaybackConfiguration>) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            otherMusicPlaying = configs.any {
+                it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+            }
+            mediaPlayer?.let { applyVolume(it) }
+        }
+
+        private fun applyVolume(player: MediaPlayer) {
+            val enabled = prefs?.getBoolean("enable_audio", false) ?: false
+            val volume = if (enabled && !otherMusicPlaying) 1.0f else 0f
+            player.setVolume(volume, volume)
+        }
         private fun applySpeed(player: MediaPlayer, speed: Float) {
             try {
                 if (visible) {
@@ -543,5 +591,7 @@ class VideoWallpaperService : WallpaperService() {
         const val PREF_SCALING_MODE = "scaling_mode"
         const val DEFAULT_SPEED = 1.0f
         const val DEFAULT_SCALING_MODE = MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+        const val PREF_ROTATION = "rotation_degrees"
+        const val PREF_ROTATED_PATH = "rotated_video_path"
     }
 }

@@ -5,7 +5,8 @@ plugins {
 
 android {
     namespace = "io.github.codeg0blin.videowallpaper"
-    compileSdk = 34
+    compileSdk = 36
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "io.github.codeg0blin.videowallpaper"

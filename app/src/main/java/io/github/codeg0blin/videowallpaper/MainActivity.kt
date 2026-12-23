@@ -3,16 +3,22 @@ package io.github.codeg0blin.videowallpaper
 import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.View
+import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.SeekBar
@@ -20,9 +26,10 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceManager
-import io.github.codeg0blin.videowallpaper.R
-import io.github.codeg0blin.videowallpaper.VideoWallpaperService
 import io.github.codeg0blin.videowallpaper.databinding.ActivityMainBinding
+import java.io.File
+import java.nio.ByteBuffer
+import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -48,15 +55,15 @@ class MainActivity : AppCompatActivity() {
     // Current preview MediaPlayer, captured so we can re-apply speed when the
     // slider moves without needing to re-prepare the whole VideoView.
     private var previewPlayer: MediaPlayer? = null
-    private var currentSpeed: Float = VideoWallpaperService.Companion.DEFAULT_SPEED
-    private var currentScalingMode: Int = VideoWallpaperService.Companion.DEFAULT_SCALING_MODE
+    private var currentSpeed: Float = VideoWallpaperService.DEFAULT_SPEED
+    private var currentScalingMode: Int = VideoWallpaperService.DEFAULT_SCALING_MODE
 
     // Debounce handler — delays writing speed to prefs until 500ms after the
     // user lifts their finger, so rapid slider adjustments don't each trigger
     // a wallpaper service re-prepare.
     private val speedDebounceHandler = Handler(Looper.getMainLooper())
     private val speedDebounceRunnable = Runnable {
-        prefs.edit().putFloat(VideoWallpaperService.Companion.PREF_PLAYBACK_SPEED, currentSpeed).apply()
+        prefs.edit().putFloat(VideoWallpaperService.PREF_PLAYBACK_SPEED, currentSpeed).apply()
     }
 
     private val pickVideoLauncher =
@@ -71,6 +78,11 @@ class MainActivity : AppCompatActivity() {
         binding.versionText.text = getString(R.string.version_format, appVersionName())
 
         prefs = PreferenceManager.getDefaultSharedPreferences(this)
+
+        binding.audioSwitch.isChecked = prefs.getBoolean("enable_audio", false)
+        binding.audioSwitch.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("enable_audio", isChecked).apply()
+        }
         gifPreview = GifPreview(binding.previewGif)
         binding.previewFrame.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
@@ -78,8 +90,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        currentSpeed = prefs.getFloat(VideoWallpaperService.Companion.PREF_PLAYBACK_SPEED, VideoWallpaperService.Companion.DEFAULT_SPEED)
-        currentScalingMode = prefs.getInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, VideoWallpaperService.Companion.DEFAULT_SCALING_MODE)
+        currentSpeed = prefs.getFloat(VideoWallpaperService.PREF_PLAYBACK_SPEED, VideoWallpaperService.DEFAULT_SPEED)
+        currentScalingMode = prefs.getInt(VideoWallpaperService.PREF_SCALING_MODE, VideoWallpaperService.DEFAULT_SCALING_MODE)
 
         setupSpeedControl()
         setupCropControl()
@@ -92,6 +104,8 @@ class MainActivity : AppCompatActivity() {
         binding.setWallpaperButton.setOnClickListener {
             launchLiveWallpaperPicker()
         }
+
+        binding.rotateButton.setOnClickListener { rotateVideo() }
     }
 
     /** The installed app's own versionName, so the on-screen label can't drift from build.gradle.kts. */
@@ -172,22 +186,16 @@ class MainActivity : AppCompatActivity() {
             } else {
                 MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
             }
-            prefs.edit().putInt(VideoWallpaperService.Companion.PREF_SCALING_MODE, currentScalingMode).apply()
+            prefs.edit().putInt(VideoWallpaperService.PREF_SCALING_MODE, currentScalingMode).apply()
             applyCropToGifPreview()
             applyCropToVideoPreview()
-            // Crop mode for VideoView itself is controlled by view scaleType,
-            // which VideoView doesn't expose directly the way MediaPlayer does
-            // for a raw Surface — the preview already fills its card via
-            // layout_gravity=center, so this setting's visual effect is most
-            // apparent once actually set as a wallpaper. We still persist it
-            // here so the wallpaper service picks it up immediately.
         }
     }
 
     // --- Video selection -------------------------------------------------
 
     private fun restoreSelection() {
-        val saved = prefs.getString(VideoWallpaperService.Companion.PREF_VIDEO_URI, null)
+        val saved = prefs.getString(VideoWallpaperService.PREF_VIDEO_URI, null)
         if (saved.isNullOrBlank()) return
 
         val uri = try {
@@ -229,8 +237,123 @@ class MainActivity : AppCompatActivity() {
         }
 
         selectedVideoUri = uri
-        prefs.edit().putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString()).apply()
+        // A newly picked video starts unrotated.
+        prefs.edit()
+            .putString(VideoWallpaperService.PREF_VIDEO_URI, uri.toString())
+            .remove(VideoWallpaperService.PREF_ROTATED_PATH)
+            .remove(VideoWallpaperService.PREF_ROTATION)
+            .apply()
         showPreview(uri)
+    }
+
+    // --- Rotation -----------------------------------------------------------
+
+    /** The rotated copy of the selected video, or null if it isn't rotated. */
+    private fun rotatedCopy(): File? =
+        prefs.getString(VideoWallpaperService.PREF_ROTATED_PATH, null)
+            ?.let { File(it) }?.takeIf { it.exists() }
+
+    private fun rotateVideo() {
+        val source = selectedVideoUri ?: return
+        if (showingGif) {
+            Toast.makeText(this, "Rotation works for videos only", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val degrees = (prefs.getInt(VideoWallpaperService.PREF_ROTATION, 0) + 90) % 360
+        setButtonsEnabled(false)
+
+        thread {
+            // At 0 degrees we just go back to the original file.
+            val out = if (degrees == 0) null
+            else File(filesDir, "rotated_${System.currentTimeMillis()}.mp4")
+            val ok = try {
+                if (out != null) writeRotatedCopy(source, degrees, out)
+                true
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Rotation failed", e)
+                out?.delete()
+                false
+            }
+
+            runOnUiThread {
+                setButtonsEnabled(true)
+                if (!ok) {
+                    Toast.makeText(this, "Couldn't rotate this video", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val edit = prefs.edit().putInt(VideoWallpaperService.PREF_ROTATION, degrees)
+                if (out != null) {
+                    edit.putString(VideoWallpaperService.PREF_ROTATED_PATH, out.path)
+                } else {
+                    edit.remove(VideoWallpaperService.PREF_ROTATED_PATH)
+                }
+                edit.apply()
+                // Delete older rotated copies so they don't pile up.
+                filesDir.listFiles()
+                    ?.filter { it.name.startsWith("rotated_") && it != out }
+                    ?.forEach { it.delete() }
+                showPreview(source)
+            }
+        }
+    }
+
+    private fun setButtonsEnabled(enabled: Boolean) {
+        binding.rotateButton.isEnabled = enabled
+        binding.pickButton.isEnabled = enabled
+        binding.setWallpaperButton.isEnabled = enabled
+    }
+
+    /** Copies the video without re-encoding, changing only its rotation mark. */
+    private fun writeRotatedCopy(source: Uri, degrees: Int, out: File) {
+        val retriever = MediaMetadataRetriever()
+        val original = try {
+            retriever.setDataSource(applicationContext, source)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toInt() ?: 0
+        } finally {
+            retriever.release()
+        }
+
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(applicationContext, source, null)
+            val output = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = output
+
+            val tracks = mutableMapOf<Int, Int>()
+            var bufferSize = 4 * 1024 * 1024
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
+                tracks[i] = output.addTrack(format)
+                extractor.selectTrack(i)
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    bufferSize = maxOf(bufferSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+            }
+
+            output.setOrientationHint((original + degrees) % 360)
+            output.start()
+
+            val buffer = ByteBuffer.allocate(bufferSize)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                val flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else 0
+                info.set(0, size, extractor.sampleTime, flags)
+                output.writeSampleData(tracks.getValue(extractor.sampleTrackIndex), buffer, info)
+                extractor.advance()
+            }
+            output.stop()
+        } finally {
+            muxer?.release()
+            extractor.release()
+        }
     }
 
     // --- Video preview crop ------------------------------------------------
@@ -316,7 +439,7 @@ class MainActivity : AppCompatActivity() {
 
             selectedVideoUri = uri
             if (persistSelection) {
-                prefs.edit().putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString()).apply()
+                prefs.edit().putString(VideoWallpaperService.PREF_VIDEO_URI, uri.toString()).apply()
             }
             showingGif = true
 
@@ -348,7 +471,7 @@ class MainActivity : AppCompatActivity() {
         binding.previewGif.visibility = View.GONE
         binding.noVideoText.visibility = View.GONE
         binding.previewVideo.visibility = View.VISIBLE
-        binding.previewVideo.setVideoURI(uri)
+        binding.previewVideo.setVideoURI(rotatedCopy()?.let { Uri.fromFile(it) } ?: uri)
         binding.previewVideo.setOnPreparedListener { mp ->
             mp.isLooping = true
             mp.setVolume(0f, 0f)
