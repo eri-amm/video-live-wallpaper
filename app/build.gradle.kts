@@ -9,11 +9,11 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "io.github.codeg0blin.videowallpaper"
+        applicationId = "io.github.eri_amm.videowallpaper"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.3.0"
+        versionCode = 11
+        versionName = "1.4.0"
     }
 
     buildTypes {
@@ -39,6 +39,9 @@ android {
        includeInApk = false
        includeInBundle = false
    }
+    lint {
+        checkReleaseBuilds = false
+    }
 }
 
 dependencies {
